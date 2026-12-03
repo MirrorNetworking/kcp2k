@@ -156,6 +156,10 @@ namespace kcp2k
             if (len < 0)
                 throw new NotSupportedException("Receive ispeek for negative len is not supported!");
 
+            // drop heads that can never be assembled, otherwise PeekSize stays
+            // at -1 and later messages are stuck behind them.
+            DiscardUnassemblableReceiveHeads();
+
             if (rcv_queue.Count == 0)
                 return -1;
 
@@ -235,12 +239,132 @@ namespace kcp2k
             return len;
         }
 
+
+        // If the message at the head of rcv_queue needs more fragments than
+        // rcv_wnd can ever hold, PeekSize would stay at -1 forever and every
+        // later reliable message would be stuck behind it.
+        //
+        // This happens when peers are configured with different receive
+        // windows: Send() only checks the local rcv_wnd, so a sender with a
+        // larger window can emit a message the receiver cannot reassemble.
+        // A corrupt or crafted segment can also advertise an impossible frg.
+        //
+        // Drop the unassemblable message and advance rcv_nxt past it so a
+        // leftover tail cannot be reassembled as a different message.
+        // If the next segment is already present and does not continue the
+        // fragment chain, only the broken/impossible prefix is dropped, so a
+        // single crafted high frg value does not skip later valid messages.
+        void DiscardUnassemblableReceiveHeads()
+        {
+            while (rcv_queue.Count > 0)
+            {
+                Segment head = rcv_queue.Peek();
+
+                // a message with (frg + 1) fragments can only be assembled
+                // if it fits into the receive window.
+                if (head.frg + 1u <= rcv_wnd)
+                    break;
+
+                bool recover = rcv_queue.Count >= rcv_wnd;
+                uint firstSn = head.sn;
+                uint claimedEndSn = firstSn + head.frg + 1u;
+
+                // walk the consecutive fragment chain from the head.
+                // rcv_queue is in sequence order by construction.
+                uint expectedSn = firstSn;
+                uint expectedFrg = head.frg;
+                bool chainBrokenByPresentSegment = false;
+
+                foreach (Segment seg in rcv_queue)
+                {
+                    if (seg.sn != expectedSn || seg.frg != expectedFrg)
+                    {
+                        chainBrokenByPresentSegment = true;
+                        break;
+                    }
+
+                    expectedSn++;
+                    if (expectedFrg == 0)
+                        break;
+                    expectedFrg--;
+                }
+
+                // if the chain is still consistent, look at rcv_buf for either
+                // more of this message or a present segment that does not belong.
+                if (!chainBrokenByPresentSegment && expectedSn != claimedEndSn)
+                {
+                    foreach (Segment seg in rcv_buf)
+                    {
+                        int cmp = Utils.TimeDiff(seg.sn, expectedSn);
+                        if (cmp < 0)
+                            continue;
+                        if (cmp > 0)
+                            break;
+
+                        if (seg.frg != expectedFrg)
+                        {
+                            chainBrokenByPresentSegment = true;
+                            break;
+                        }
+
+                        expectedSn++;
+                        if (expectedFrg == 0)
+                            break;
+                        expectedFrg--;
+                    }
+                }
+
+                // if a later segment is already present and does not continue
+                // the chain, only drop the impossible prefix. otherwise skip
+                // the whole claimed message, including fragments still in flight.
+                uint endSn = chainBrokenByPresentSegment ? expectedSn : claimedEndSn;
+
+                while (rcv_queue.Count > 0)
+                {
+                    Segment seg = rcv_queue.Peek();
+                    if (Utils.TimeDiff(seg.sn, firstSn) < 0 ||
+                        Utils.TimeDiff(seg.sn, endSn) >= 0)
+                        break;
+
+                    SegmentDelete(rcv_queue.Dequeue());
+                }
+
+                if (Utils.TimeDiff(rcv_nxt, endSn) < 0)
+                    rcv_nxt = endSn;
+
+                for (int i = rcv_buf.Count - 1; i >= 0; --i)
+                {
+                    Segment seg = rcv_buf[i];
+                    if (Utils.TimeDiff(seg.sn, rcv_nxt) < 0 ||
+                        (Utils.TimeDiff(seg.sn, firstSn) >= 0 &&
+                         Utils.TimeDiff(seg.sn, endSn) < 0))
+                    {
+                        SegmentDelete(seg);
+                        rcv_buf.RemoveAt(i);
+                    }
+                }
+
+                if (recover && rcv_queue.Count < rcv_wnd)
+                    probe |= ASK_TELL;
+
+                MoveReceiveBufferReadySegmentsToQueue();
+            }
+        }
+
         // ikcp_peeksize
         // check the size of next message in the recv queue.
         // returns -1 if there is no message, or if the message is still incomplete.
+        // unassemblable heads (frg + 1 > rcv_wnd) are discarded first so a later
+        // complete message can be measured and received.
         public int PeekSize()
         {
             int length = 0;
+
+            // drop heads that can never be assembled before measuring.
+            // otherwise PeekSize stays at -1 forever and high level code
+            // that only checks PeekSize, such as KcpPeer.ReceiveNextReliable,
+            // never reads a later complete message.
+            DiscardUnassemblableReceiveHeads();
 
             // empty queue?
             if (rcv_queue.Count == 0) return -1;

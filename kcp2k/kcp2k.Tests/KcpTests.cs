@@ -1,4 +1,6 @@
 // test some of the internal Kcp.cs functions to guarantee stability.
+using System;
+using System.Collections.Generic;
 using NUnit.Framework;
 
 namespace kcp2k.Tests
@@ -617,6 +619,259 @@ namespace kcp2k.Tests
             // check returns 'ts_flush + interval', or in other words,
             // 'interval' seconds after UPDATE was called. so 1+100 = 101.
             Assert.That(next, Is.EqualTo(1 + kcp.interval));
+        }
+
+        static void WriteSegmentData(Segment seg, byte[] payload)
+        {
+            seg.data.SetLength(0);
+            seg.data.Write(payload, 0, payload.Length);
+        }
+
+        static void Pump(Kcp a, Kcp b, Queue<byte[]> a2b, Queue<byte[]> b2a, ref uint time)
+        {
+            a.Update(time);
+            while (a2b.Count > 0)
+            {
+                byte[] packet = a2b.Dequeue();
+                b.Input(packet, 0, packet.Length);
+            }
+
+            b.Update(time);
+            while (b2a.Count > 0)
+            {
+                byte[] packet = b2a.Dequeue();
+                a.Input(packet, 0, packet.Length);
+            }
+
+            time += 10;
+        }
+
+        static List<byte[]> PumpUntilReceive(Kcp sender, Kcp receiver, Queue<byte[]> a2b, Queue<byte[]> b2a, int bufferSize, int maxTicks = 4000)
+        {
+            uint time = 1;
+            List<byte[]> received = new List<byte[]>();
+            byte[] buffer = new byte[bufferSize];
+
+            for (int i = 0; i < maxTicks; ++i)
+            {
+                Pump(sender, receiver, a2b, b2a, ref time);
+
+                while (true)
+                {
+                    int size = receiver.PeekSize();
+                    if (size <= 0) break;
+                    int n = receiver.Receive(buffer, buffer.Length);
+                    if (n <= 0) break;
+                    byte[] msg = new byte[n];
+                    Buffer.BlockCopy(buffer, 0, msg, 0, n);
+                    received.Add(msg);
+                }
+            }
+
+            return received;
+        }
+
+        static void Pair(out Kcp sender, out Kcp receiver, out Queue<byte[]> a2b, out Queue<byte[]> b2a)
+        {
+            Queue<byte[]> toReceiver = new Queue<byte[]>();
+            Queue<byte[]> toSender = new Queue<byte[]>();
+
+            sender = new Kcp(1, (data, len) =>
+            {
+                byte[] copy = new byte[len];
+                Buffer.BlockCopy(data, 0, copy, 0, len);
+                toReceiver.Enqueue(copy);
+            });
+            receiver = new Kcp(1, (data, len) =>
+            {
+                byte[] copy = new byte[len];
+                Buffer.BlockCopy(data, 0, copy, 0, len);
+                toSender.Enqueue(copy);
+            });
+
+            a2b = toReceiver;
+            b2a = toSender;
+        }
+
+        // if the first queued message needs more fragments than rcv_wnd, PeekSize
+        // used to return -1 forever. a later complete message must still be readable,
+        // and a leftover tail of the oversized message must not be delivered.
+        [Test]
+        public void PeekSize_Fragmented_Unassemblable_DoesNotDeliverTailOrBlockLaterMessage()
+        {
+            void Output(byte[] data, int len) {}
+
+            Kcp kcp = new Kcp(0, Output);
+            kcp.rcv_wnd = 4;
+            kcp.rcv_nxt = 6;
+
+            // oversized message claims 6 fragments, but only 4 fit in rcv_wnd.
+            for (int i = 0; i < 4; ++i)
+            {
+                Segment part = new Segment();
+                part.sn = (uint)i;
+                part.frg = (uint)(5 - i);
+                WriteSegmentData(part, new byte[] { (byte)(0xA0 + i) });
+                kcp.rcv_queue.Enqueue(part);
+            }
+
+            // leftover tail still sitting in rcv_buf, plus a later complete message.
+            Segment tailA = new Segment();
+            tailA.sn = 4;
+            tailA.frg = 1;
+            WriteSegmentData(tailA, new byte[] { 0xB0 });
+            kcp.InsertSegmentInReceiveBuffer(tailA);
+
+            Segment tailB = new Segment();
+            tailB.sn = 5;
+            tailB.frg = 0;
+            WriteSegmentData(tailB, new byte[] { 0xB1 });
+            kcp.InsertSegmentInReceiveBuffer(tailB);
+
+            byte[] followUp = { 0x11, 0x22, 0x33, 0x44, 0x55 };
+            Segment later = new Segment();
+            later.sn = 6;
+            later.frg = 0;
+            WriteSegmentData(later, followUp);
+            kcp.InsertSegmentInReceiveBuffer(later);
+
+            // PeekSize must skip the unassemblable message and the leftover tail,
+            // then report the later complete message.
+            Assert.That(kcp.PeekSize(), Is.EqualTo(followUp.Length));
+
+            byte[] buffer = new byte[32];
+            int n = kcp.Receive(buffer, buffer.Length);
+            Assert.That(n, Is.EqualTo(followUp.Length));
+            byte[] got = new byte[n];
+            Buffer.BlockCopy(buffer, 0, got, 0, n);
+            Assert.That(got, Is.EqualTo(followUp));
+            Assert.That(kcp.PeekSize(), Is.EqualTo(-1));
+            Assert.That(kcp.rcv_nxt, Is.EqualTo(7));
+        }
+
+        // a crafted high frg on a single segment must not skip a later valid message
+        // that is already in the receive queue.
+        [Test]
+        public void PeekSize_ImpossibleFragment_DoesNotSkipLaterPresentMessage()
+        {
+            void Output(byte[] data, int len) {}
+
+            Kcp kcp = new Kcp(0, Output);
+
+            byte[] first = { 0x11, 0x22, 0x33, 0x44 };
+            Segment part1 = new Segment();
+            part1.sn = 0;
+            part1.frg = 0;
+            WriteSegmentData(part1, first);
+            kcp.rcv_queue.Enqueue(part1);
+
+            Segment poison = new Segment();
+            poison.sn = 1;
+            poison.frg = 255;
+            WriteSegmentData(poison, new byte[] { 0xEE });
+            kcp.rcv_queue.Enqueue(poison);
+
+            byte[] second = { 0x01, 0x02, 0x03, 0x04 };
+            Segment part2 = new Segment();
+            part2.sn = 2;
+            part2.frg = 0;
+            WriteSegmentData(part2, second);
+            kcp.rcv_queue.Enqueue(part2);
+
+            kcp.rcv_nxt = 3;
+
+            byte[] buffer = new byte[32];
+            int n = kcp.Receive(buffer, buffer.Length);
+            Assert.That(n, Is.EqualTo(first.Length));
+            byte[] got = new byte[n];
+            Buffer.BlockCopy(buffer, 0, got, 0, n);
+            Assert.That(got, Is.EqualTo(first));
+
+            n = kcp.Receive(buffer, buffer.Length);
+            Assert.That(n, Is.EqualTo(second.Length));
+            got = new byte[n];
+            Buffer.BlockCopy(buffer, 0, got, 0, n);
+            Assert.That(got, Is.EqualTo(second));
+            Assert.That(kcp.PeekSize(), Is.EqualTo(-1));
+        }
+
+        // incomplete messages that still fit in the window must keep waiting.
+        [Test]
+        public void PeekSize_Fragmented_IncompleteButFitsWindow_StillWaits()
+        {
+            void Output(byte[] data, int len) {}
+
+            Kcp kcp = new Kcp(0, Output);
+            kcp.rcv_wnd = 4;
+
+            Segment part1 = new Segment();
+            part1.sn = 0;
+            part1.frg = 3; // four fragments, which fits rcv_wnd
+            part1.data.Position = 10;
+            kcp.rcv_queue.Enqueue(part1);
+
+            Segment part2 = new Segment();
+            part2.sn = 1;
+            part2.frg = 2;
+            part2.data.Position = 10;
+            kcp.rcv_queue.Enqueue(part2);
+
+            Assert.That(kcp.PeekSize(), Is.EqualTo(-1));
+            Assert.That(kcp.rcv_queue.Count, Is.EqualTo(2));
+        }
+
+        // sender with a larger receive window can emit more fragments than the
+        // receiver can hold. the oversized message must not block a later one.
+        [Test]
+        public void Receive_HeadFragmentsExceedWindow_AllowsLaterMessage()
+        {
+            Pair(out Kcp sender, out Kcp receiver, out Queue<byte[]> a2b, out Queue<byte[]> b2a);
+
+            sender.SetWindowSize(256, 256);
+            sender.SetNoDelay(1, 10, 2, true);
+            receiver.SetNoDelay(1, 10, 2, true);
+
+            int fragmentCount = Kcp.WND_RCV + 20;
+            byte[] oversized = new byte[fragmentCount * (int)sender.mss];
+            for (int i = 0; i < oversized.Length; ++i)
+                oversized[i] = (byte)(i * 3);
+
+            byte[] followUp = new byte[500];
+            for (int i = 0; i < followUp.Length; ++i)
+                followUp[i] = 0x5A;
+
+            Assert.That(sender.Send(oversized, 0, oversized.Length), Is.EqualTo(0));
+            Assert.That(sender.Send(followUp, 0, followUp.Length), Is.EqualTo(0));
+
+            List<byte[]> received = PumpUntilReceive(sender, receiver, a2b, b2a, oversized.Length + 1024);
+
+            Assert.That(received.Count, Is.EqualTo(1), "the follow-up message should be readable after the unassemblable head is skipped");
+            Assert.That(received[0], Is.EqualTo(followUp));
+            Assert.That(receiver.PeekSize(), Is.EqualTo(-1));
+        }
+
+        // a fragmented message that still fits in the receive window must be
+        // reassembled instead of being discarded by the unassemblable-head path.
+        [Test]
+        public void Receive_FragmentedMessageWithinWindow_IsReassembled()
+        {
+            Pair(out Kcp sender, out Kcp receiver, out Queue<byte[]> a2b, out Queue<byte[]> b2a);
+
+            sender.SetNoDelay(1, 10, 2, true);
+            receiver.SetNoDelay(1, 10, 2, true);
+
+            // default MTU (1200) has mss > 500, so use more than one MSS
+            // to actually exercise reassembly.
+            byte[] payload = new byte[(int)sender.mss + 500];
+            for (int i = 0; i < payload.Length; ++i)
+                payload[i] = (byte)(i * 17 + 3);
+
+            Assert.That(sender.Send(payload, 0, payload.Length), Is.EqualTo(0));
+
+            List<byte[]> received = PumpUntilReceive(sender, receiver, a2b, b2a, payload.Length + 64);
+
+            Assert.That(received.Count, Is.EqualTo(1));
+            Assert.That(received[0], Is.EqualTo(payload));
         }
     }
 }
